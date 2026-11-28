@@ -192,3 +192,27 @@ fn language_slot(language: Option<&str>) -> Result<usize, TranscribeError> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{language_slot, TranscribeError};
+
+    #[test]
+    fn language_slots_match_multilingual_v2_encoder() {
+        // Slot 0 is automatic. The released encoder config assigns these to 1–21.
+        let expected = [
+            "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az",
+            "tg", "de", "it", "nl", "pl", "pt", "tt",
+        ];
+        for (index, code) in expected.into_iter().enumerate() {
+            assert_eq!(language_slot(Some(code)).unwrap(), index + 1, "{code}");
+        }
+        assert_eq!(language_slot(None).unwrap(), 0);
+        assert_eq!(language_slot(Some("auto")).unwrap(), 0);
+        assert_eq!(language_slot(Some("kz")).unwrap(), 3);
+        assert!(matches!(
+            language_slot(Some("xx")),
+            Err(TranscribeError::Config(_))
+        ));
+    }
+}
