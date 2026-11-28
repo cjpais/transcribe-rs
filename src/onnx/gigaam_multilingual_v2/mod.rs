@@ -1,0 +1,194 @@
+//! Full-context GigaAM Multilingual-v2 RNN-T INT8 inference.
+
+use std::{fs::File, path::Path};
+
+use ndarray::{Array1, Array2, Axis, Ix3};
+use ndarray_npy::NpzReader;
+use ort::{inputs, session::Session, value::TensorRef};
+use sentencepiece_rs::SentencePieceProcessor;
+
+use super::session::create_session_with_threads;
+use crate::features::log_mel_spectrogram;
+use crate::{
+    ModelCapabilities, SpeechModel, TranscribeError, TranscribeOptions, TranscriptionResult,
+};
+
+const PREFIX: &str = "multilingual_v2_rnnt";
+const SAMPLE_RATE: usize = 16_000;
+const WINDOW_LENGTH: usize = 320;
+const HOP_LENGTH: usize = 160;
+const MEL_BINS: usize = 64;
+const LANGUAGE_SLOTS: usize = 32;
+const MAX_SAMPLES: usize = 30 * SAMPLE_RATE;
+
+// The released encoder uses slot 0 for automatic conditioning, then these slots in order.
+const LANGUAGES: &[&str] = &[
+    "ru", "en", "kk", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk", "az", "tg", "de",
+    "it", "nl", "pl", "pt", "tt",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct GigaamMultilingualV2Params {
+    /// Single source-language code. None and "auto" select automatic conditioning.
+    pub language: Option<String>,
+}
+
+pub struct GigaamMultilingualV2Model {
+    encoder: Session,
+    advance: Session,
+    tokenizer: SentencePieceProcessor,
+    window: Vec<f32>,
+    filterbank: Array2<f32>,
+}
+
+impl GigaamMultilingualV2Model {
+    /// Load the published full-context INT8 package. The model emits the formatted E2E head.
+    pub fn load(model_dir: &Path) -> Result<Self, TranscribeError> {
+        let encoder = model_dir.join(format!("{PREFIX}_encoder.int8.onnx"));
+        let advance = model_dir.join(format!("{PREFIX}_advance.onnx"));
+        let tokenizer = model_dir.join(format!("{PREFIX}_e2e_tokenizer.model"));
+        let mel = model_dir.join(format!("{PREFIX}_mel.npz"));
+        for path in [&encoder, &advance, &tokenizer, &mel] {
+            if !path.is_file() {
+                return Err(TranscribeError::ModelNotFound(path.clone()));
+            }
+        }
+
+        let mut mel = NpzReader::new(File::open(mel)?)
+            .map_err(|err| TranscribeError::Config(format!("GigaAM mel archive: {err}")))?;
+        let window: Array1<f32> = mel
+            .by_name("window")
+            .map_err(|err| TranscribeError::Config(format!("GigaAM mel window: {err}")))?;
+        let filterbank: Array2<f32> = mel
+            .by_name("filterbank")
+            .map_err(|err| TranscribeError::Config(format!("GigaAM mel filterbank: {err}")))?;
+        if window.len() != WINDOW_LENGTH || filterbank.dim() != (WINDOW_LENGTH / 2 + 1, MEL_BINS) {
+            return Err(TranscribeError::Config(
+                "Invalid GigaAM mel dimensions".into(),
+            ));
+        }
+        let tokenizer = SentencePieceProcessor::open(tokenizer)
+            .map_err(|err| TranscribeError::Config(format!("GigaAM E2E tokenizer: {err}")))?;
+        Ok(Self {
+            encoder: create_session_with_threads(&encoder, 3)?,
+            advance: create_session_with_threads(&advance, 3)?,
+            tokenizer,
+            window: window.to_vec(),
+            filterbank: filterbank.t().as_standard_layout().into_owned(),
+        })
+    }
+
+    pub fn transcribe_with(
+        &mut self,
+        samples: &[f32],
+        params: &GigaamMultilingualV2Params,
+    ) -> Result<TranscriptionResult, TranscribeError> {
+        self.infer(samples, params.language.as_deref())
+    }
+
+    fn infer(
+        &mut self,
+        samples: &[f32],
+        language: Option<&str>,
+    ) -> Result<TranscriptionResult, TranscribeError> {
+        let mut language_vector = Array2::<f32>::zeros((1, LANGUAGE_SLOTS));
+        language_vector[[0, language_slot(language)?]] = 1.0;
+        if samples.len() < WINDOW_LENGTH {
+            return Ok(TranscriptionResult {
+                text: String::new(),
+                segments: None,
+            });
+        }
+        if samples.len() > MAX_SAMPLES {
+            return Err(TranscribeError::Audio(
+                "GigaAM Multilingual-v2 requires clips of at most 30 seconds".into(),
+            ));
+        }
+
+        let features = log_mel_spectrogram(samples, HOP_LENGTH, &self.window, &self.filterbank);
+        let frame_count = features.nrows() as i64;
+        let features = features
+            .reversed_axes()
+            .as_standard_layout()
+            .into_owned()
+            .insert_axis(Axis(0));
+        let lengths = ndarray::arr1(&[frame_count]);
+        let mut encoded = self.encoder.run(inputs! {
+            "audio_signal" => TensorRef::from_array_view(features.view())?,
+            "length" => TensorRef::from_array_view(lengths.view())?,
+            "language_vector" => TensorRef::from_array_view(language_vector.view())?,
+        })?;
+        let projected = encoded
+            .remove("head_outputs")
+            .ok_or_else(|| TranscribeError::Inference("Missing GigaAM head_outputs".into()))?;
+        let lengths = encoded
+            .remove("encoded_len")
+            .ok_or_else(|| TranscribeError::Inference("Missing GigaAM encoded_len".into()))?;
+        let decoded = self
+            .advance
+            .run(inputs! { "projected" => projected, "lengths" => lengths })?;
+        let tokens = decoded
+            .get("tokens")
+            .ok_or_else(|| TranscribeError::Inference("Missing GigaAM tokens".into()))?
+            .try_extract_array::<i64>()?
+            .into_dimensionality::<Ix3>()?;
+        if tokens.shape()[1..] != [2, 1] {
+            return Err(TranscribeError::Inference(
+                "Invalid GigaAM token dimensions".into(),
+            ));
+        }
+        // Advance emits [step, head, batch]. The published head order is E2E, raw.
+        let ids: Vec<usize> = tokens
+            .slice(ndarray::s![.., 0, 0])
+            .iter()
+            .filter(|&&id| id >= 0)
+            .map(|&id| id as usize)
+            .collect();
+        let text = self
+            .tokenizer
+            .decode_ids(&ids)
+            .map_err(|err| TranscribeError::Inference(format!("GigaAM E2E decode: {err}")))?;
+        Ok(TranscriptionResult {
+            text,
+            segments: None,
+        })
+    }
+}
+
+impl SpeechModel for GigaamMultilingualV2Model {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            name: "GigaAM Multilingual-v2",
+            engine_id: "gigaam_multilingual_v2",
+            sample_rate: SAMPLE_RATE as u32,
+            languages: LANGUAGES,
+            supports_timestamps: false,
+            supports_translation: false,
+            supports_streaming: false,
+        }
+    }
+
+    fn transcribe_raw(
+        &mut self,
+        samples: &[f32],
+        options: &TranscribeOptions,
+    ) -> Result<TranscriptionResult, TranscribeError> {
+        self.infer(samples, options.language.as_deref())
+    }
+}
+
+fn language_slot(language: Option<&str>) -> Result<usize, TranscribeError> {
+    match language.unwrap_or("auto") {
+        "auto" => Ok(0),
+        language => {
+            let code = if language == "kz" { "kk" } else { language };
+            LANGUAGES
+                .iter()
+                .position(|&item| item == code)
+                .map(|index| index + 1)
+                .ok_or_else(|| {
+                    TranscribeError::Config(format!("Unsupported GigaAM language hint: {language}"))
+                })
+        }
+    }
+}

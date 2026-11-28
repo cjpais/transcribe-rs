@@ -25,6 +25,7 @@ No features are enabled by default. Pick the engines you need:
 | Feature | Engines |
 |---------|---------|
 | `onnx` | Parakeet, Canary, Cohere, Moonshine, SenseVoice, GigaAM (via ONNX Runtime) |
+| `gigaam-multilingual-v2` | GigaAM Multilingual-v2 RNN-T INT8 (includes `onnx`) |
 | `whisper-cpp` | Whisper (local, GGML via whisper.cpp with Metal/Vulkan/CUDA) |
 | `whisperfile` | Whisperfile (local server wrapper) |
 | `openai` | OpenAI API (remote, async) |
@@ -235,6 +236,28 @@ let mut model = GigaAMModel::load(
 )?;
 let result = model.transcribe_file(&PathBuf::from("audio.wav"), &transcribe_rs::TranscribeOptions::default())?;
 ```
+
+### GigaAM Multilingual-v2
+
+The `gigaam-multilingual-v2` feature enables offline, formatted transcription
+with the full-context INT8 package. Use mono 16 kHz input up to 30 seconds per
+call. The result contains text without word timestamps. [Pinned model package](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx/tree/2ba2f3882940b11703320abcbf3163b0247a57ef)
+
+Download `multilingual_v2_rnnt_encoder.int8.onnx`,
+`multilingual_v2_rnnt_advance.onnx`, `multilingual_v2_rnnt_e2e_tokenizer.model`,
+and `multilingual_v2_rnnt_mel.npz` into one directory.
+
+```sh
+cargo run --features gigaam-multilingual-v2 --example gigaam_multilingual_v2 -- \
+  models/gigaam-multilingual-v2 clip.wav ba
+```
+
+Supported hints are Armenian (`hy`), Azerbaijani (`az`), Bashkir (`ba`),
+Belarusian (`be`), Dutch (`nl`), English (`en`), French (`fr`), Georgian (`ka`),
+German (`de`), Italian (`it`), Kazakh (`kk`), Kyrgyz (`ky`), Polish (`pl`),
+Portuguese (`pt`), Romanian (`ro`), Russian (`ru`), Spanish (`es`), Tajik (`tg`),
+Tatar (`tt`), Turkmen (`tk`), and Uzbek (`uz`). Omit the hint or pass `auto` for
+automatic conditioning. `kz` aliases `kk`.
 
 ### Whisper (whisper.cpp)
 
