@@ -243,14 +243,17 @@ The `gigaam-multilingual-v2` feature enables offline, formatted transcription
 with the full-context INT8 package. Use mono 16 kHz input up to 30 seconds per
 call. The result contains text without word timestamps. [Pinned model package](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx/tree/2ba2f3882940b11703320abcbf3163b0247a57ef)
 
-Download `multilingual_v2_rnnt_encoder.int8.onnx`,
-`multilingual_v2_rnnt_advance.onnx`, `multilingual_v2_rnnt_e2e_tokenizer.model`,
-and `multilingual_v2_rnnt_mel.npz` into one directory.
+Download the four runtime files and transcribe the included Russian sample:
 
 ```sh
-cargo run --features gigaam-multilingual-v2 --example gigaam_multilingual_v2 -- \
-  models/gigaam-multilingual-v2 clip.wav ba
+hf download ai-babai/gigaam-multilingual-v2-onnx --revision 2ba2f3882940b11703320abcbf3163b0247a57ef \
+  multilingual_v2_rnnt_encoder.int8.onnx multilingual_v2_rnnt_advance.onnx \
+  multilingual_v2_rnnt_e2e_tokenizer.model multilingual_v2_rnnt_mel.npz \
+  --local-dir models/gigaam-multilingual-v2
+cargo run --features gigaam-multilingual-v2 --example gigaam_multilingual_v2
 ```
+
+For your own WAV, append `-- models/gigaam-multilingual-v2 clip.wav ba` to use a Bashkir hint.
 
 Supported hints are Armenian (`hy`), Azerbaijani (`az`), Bashkir (`ba`),
 Belarusian (`be`), Dutch (`nl`), English (`en`), French (`fr`), Georgian (`ka`),
@@ -347,6 +350,7 @@ All audio input must be **16 kHz, mono, 16-bit PCM WAV**.
 | SenseVoice (int8) | [blob.handy.computer](https://blob.handy.computer/sense-voice-int8.tar.gz) / [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) |
 | Moonshine | [blob.handy.computer (base)](https://blob.handy.computer/moonshine-base.tar.gz), [blob.handy.computer (tiny streaming en)](https://blob.handy.computer/moonshine-tiny-streaming-en.tar.gz), [blob.handy.computer (small streaming en)](https://blob.handy.computer/moonshine-small-streaming-en.tar.gz), [blob.handy.computer (medium streaming en)](https://blob.handy.computer/moonshine-medium-streaming-en.tar.gz) |
 | GigaAM | [HuggingFace](https://huggingface.co/istupakov/gigaam-v3-onnx/tree/main) |
+| GigaAM Multilingual-v2 (int8) | [Hugging Face](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx/tree/2ba2f3882940b11703320abcbf3163b0247a57ef) |
 | Whisper (GGML) | [HuggingFace](https://huggingface.co/ggerganov/whisper.cpp/tree/main) |
 | Whisperfile binary | [GitHub](https://github.com/mozilla-ai/llamafile/releases/download/0.9.3/whisperfile-0.9.3) |
 

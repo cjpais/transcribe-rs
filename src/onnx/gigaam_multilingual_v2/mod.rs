@@ -2,12 +2,13 @@
 
 use std::{fs::File, path::Path};
 
-use ndarray::{Array1, Array2, Axis, Ix3};
+use ndarray::{Array1, Array2, ArrayView3, Axis, Ix3};
 use ndarray_npy::NpzReader;
 use ort::{inputs, session::Session, value::TensorRef};
 use sentencepiece_rs::SentencePieceProcessor;
 
 use super::session::create_session_with_threads;
+use super::Quantization;
 use crate::features::log_mel_spectrogram;
 use crate::{
     ModelCapabilities, SpeechModel, TranscribeError, TranscribeOptions, TranscriptionResult,
@@ -27,6 +28,16 @@ const LANGUAGES: &[&str] = &[
     "it", "nl", "pl", "pt", "tt",
 ];
 
+const CAPABILITIES: ModelCapabilities = ModelCapabilities {
+    name: "GigaAM Multilingual-v2",
+    engine_id: "gigaam_multilingual_v2",
+    sample_rate: SAMPLE_RATE as u32,
+    languages: LANGUAGES,
+    supports_timestamps: false,
+    supports_translation: false,
+    supports_streaming: false,
+};
+
 #[derive(Debug, Clone, Default)]
 pub struct GigaamMultilingualV2Params {
     /// Single source-language code. None and "auto" select automatic conditioning.
@@ -43,7 +54,12 @@ pub struct GigaamMultilingualV2Model {
 
 impl GigaamMultilingualV2Model {
     /// Load the published full-context INT8 package. The model emits the formatted E2E head.
-    pub fn load(model_dir: &Path) -> Result<Self, TranscribeError> {
+    pub fn load(model_dir: &Path, quantization: &Quantization) -> Result<Self, TranscribeError> {
+        if *quantization != Quantization::Int8 {
+            return Err(TranscribeError::Config(
+                "GigaAM Multilingual-v2 requires the INT8 package".into(),
+            ));
+        }
         let encoder = model_dir.join(format!("{PREFIX}_encoder.int8.onnx"));
         let advance = model_dir.join(format!("{PREFIX}_advance.onnx"));
         let tokenizer = model_dir.join(format!("{PREFIX}_e2e_tokenizer.model"));
@@ -132,18 +148,7 @@ impl GigaamMultilingualV2Model {
             .ok_or_else(|| TranscribeError::Inference("Missing GigaAM tokens".into()))?
             .try_extract_array::<i64>()?
             .into_dimensionality::<Ix3>()?;
-        if tokens.shape()[1..] != [2, 1] {
-            return Err(TranscribeError::Inference(
-                "Invalid GigaAM token dimensions".into(),
-            ));
-        }
-        // Advance emits [step, head, batch]. The published head order is E2E, raw.
-        let ids: Vec<usize> = tokens
-            .slice(ndarray::s![.., 0, 0])
-            .iter()
-            .filter(|&&id| id >= 0)
-            .map(|&id| id as usize)
-            .collect();
+        let ids = formatted_token_ids(tokens)?;
         let text = self
             .tokenizer
             .decode_ids(&ids)
@@ -157,15 +162,7 @@ impl GigaamMultilingualV2Model {
 
 impl SpeechModel for GigaamMultilingualV2Model {
     fn capabilities(&self) -> ModelCapabilities {
-        ModelCapabilities {
-            name: "GigaAM Multilingual-v2",
-            engine_id: "gigaam_multilingual_v2",
-            sample_rate: SAMPLE_RATE as u32,
-            languages: LANGUAGES,
-            supports_timestamps: false,
-            supports_translation: false,
-            supports_streaming: false,
-        }
+        CAPABILITIES
     }
 
     fn transcribe_raw(
@@ -175,6 +172,21 @@ impl SpeechModel for GigaamMultilingualV2Model {
     ) -> Result<TranscriptionResult, TranscribeError> {
         self.infer(samples, options.language.as_deref())
     }
+}
+
+fn formatted_token_ids(tokens: ArrayView3<'_, i64>) -> Result<Vec<usize>, TranscribeError> {
+    if tokens.shape()[1..] != [2, 1] {
+        return Err(TranscribeError::Inference(
+            "Invalid GigaAM token dimensions".into(),
+        ));
+    }
+    // Advance emits [step, head, batch]. The published head order is E2E, raw.
+    Ok(tokens
+        .slice(ndarray::s![.., 0, 0])
+        .iter()
+        .filter(|&&id| id >= 0)
+        .map(|&id| id as usize)
+        .collect())
 }
 
 fn language_slot(language: Option<&str>) -> Result<usize, TranscribeError> {
@@ -195,7 +207,13 @@ fn language_slot(language: Option<&str>) -> Result<usize, TranscribeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{language_slot, TranscribeError};
+    use super::{formatted_token_ids, language_slot, TranscribeError};
+
+    #[test]
+    fn formatted_tokens_use_the_e2e_head_and_skip_padding() {
+        let tokens = ndarray::arr3(&[[[7], [21]], [[-1], [22]], [[9], [-1]]]);
+        assert_eq!(formatted_token_ids(tokens.view()).unwrap(), vec![7, 9]);
+    }
 
     #[test]
     fn language_slots_match_multilingual_v2_encoder() {
