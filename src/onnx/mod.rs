@@ -23,7 +23,6 @@ pub enum Quantization {
 pub mod canary;
 pub mod cohere;
 pub mod gigaam;
-#[cfg(feature = "gigaam-multilingual-v2")]
 pub mod gigaam_multilingual_v2;
 pub mod moonshine;
 pub mod parakeet;

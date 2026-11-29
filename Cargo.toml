@@ -14,8 +14,7 @@ default = []
 audio-features = ["dep:ndarray", "dep:rustfft"]
 
 # ONNX-based models (SenseVoice, GigaAM, Parakeet, Moonshine, Canary)
-onnx = ["audio-features", "dep:ort", "dep:base64", "dep:regex", "dep:once_cell"]
-gigaam-multilingual-v2 = ["onnx", "dep:ndarray-npy", "dep:sentencepiece-rs"]
+onnx = ["audio-features", "dep:ort", "dep:base64", "dep:regex", "dep:once_cell", "dep:sentencepiece-rs"]
 
 # Whisper via whisper.cpp (CPU-only by default; add whisper-metal, whisper-vulkan, or whisper-cuda for GPU)
 whisper-cpp = ["dep:whisper-rs", "whisper-rs/raw-api"]
@@ -48,7 +47,7 @@ ort-tracing  = ["onnx", "ort/tracing"]
 ort-accel    = ["ort-cuda", "ort-tensorrt", "ort-directml", "ort-rocm", "ort-coreml", "ort-webgpu", "ort-xnnpack"]
 
 # Convenience
-all = ["onnx", "gigaam-multilingual-v2", "whisper-cpp", "whisperfile", "openai"]
+all = ["onnx", "whisper-cpp", "whisperfile", "openai"]
 
 [dependencies]
 # Always required
@@ -67,7 +66,6 @@ regex = { version = "1.11.2", optional = true }
 once_cell = { version = "1.21.3", optional = true }
 rustfft = { version = "6", optional = true }
 base64 = { version = "0.22", optional = true }
-ndarray-npy = { version = "0.10", default-features = false, features = ["npz"], optional = true }
 sentencepiece-rs = { version = "0.2.2", optional = true }
 
 # Whisperfile
@@ -107,7 +105,7 @@ required-features = ["onnx"]
 
 [[example]]
 name = "gigaam_multilingual_v2"
-required-features = ["gigaam-multilingual-v2"]
+required-features = ["onnx"]
 
 [[example]]
 name = "sense_voice"
@@ -151,7 +149,7 @@ required-features = ["onnx"]
 
 [[test]]
 name = "gigaam_multilingual_v2"
-required-features = ["gigaam-multilingual-v2"]
+required-features = ["onnx"]
 
 [[test]]
 name = "sense_voice"

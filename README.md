@@ -24,8 +24,7 @@ No features are enabled by default. Pick the engines you need:
 
 | Feature | Engines |
 |---------|---------|
-| `onnx` | Parakeet, Canary, Cohere, Moonshine, SenseVoice, GigaAM (via ONNX Runtime) |
-| `gigaam-multilingual-v2` | GigaAM Multilingual-v2 RNN-T INT8 (includes `onnx`) |
+| `onnx` | Parakeet, Canary, Cohere, Moonshine, SenseVoice, GigaAM, GigaAM Multilingual-v2 (via ONNX Runtime) |
 | `whisper-cpp` | Whisper (local, GGML via whisper.cpp with Metal/Vulkan/CUDA) |
 | `whisperfile` | Whisperfile (local server wrapper) |
 | `openai` | OpenAI API (remote, async) |
@@ -239,18 +238,18 @@ let result = model.transcribe_file(&PathBuf::from("audio.wav"), &transcribe_rs::
 
 ### GigaAM Multilingual-v2
 
-The `gigaam-multilingual-v2` feature enables offline, formatted transcription
-with the full-context INT8 package. Use mono 16 kHz input up to 30 seconds per
+The `onnx` feature includes offline, formatted transcription with the
+full-context GigaAM Multilingual-v2 INT8 package. Use mono 16 kHz input up to 30 seconds per
 call. The result contains text without word timestamps. [Pinned model package](https://huggingface.co/ai-babai/gigaam-multilingual-v2-onnx/tree/2ba2f3882940b11703320abcbf3163b0247a57ef)
 
-Download the four runtime files and transcribe the included Russian sample:
+Download the three runtime files and transcribe the included Russian sample:
 
 ```sh
 hf download ai-babai/gigaam-multilingual-v2-onnx --revision 2ba2f3882940b11703320abcbf3163b0247a57ef \
   multilingual_v2_rnnt_encoder.int8.onnx multilingual_v2_rnnt_advance.onnx \
-  multilingual_v2_rnnt_e2e_tokenizer.model multilingual_v2_rnnt_mel.npz \
+  multilingual_v2_rnnt_e2e_tokenizer.model \
   --local-dir models/gigaam-multilingual-v2
-cargo run --features gigaam-multilingual-v2 --example gigaam_multilingual_v2
+cargo run --features onnx --example gigaam_multilingual_v2
 ```
 
 For your own WAV, append `-- models/gigaam-multilingual-v2 clip.wav ba` to use a Bashkir hint.

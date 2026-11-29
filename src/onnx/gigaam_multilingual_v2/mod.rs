@@ -1,13 +1,12 @@
 //! Full-context GigaAM Multilingual-v2 RNN-T INT8 inference.
 
-use std::{fs::File, path::Path};
+use std::path::Path;
 
-use ndarray::{Array1, Array2, ArrayView3, Axis, Ix3};
-use ndarray_npy::NpzReader;
+use ndarray::{Array2, ArrayView3, Axis, Ix3};
 use ort::{inputs, session::Session, value::TensorRef};
 use sentencepiece_rs::SentencePieceProcessor;
 
-use super::session::create_session_with_threads;
+use super::session::create_session;
 use super::Quantization;
 use crate::features::log_mel_spectrogram;
 use crate::{
@@ -21,6 +20,14 @@ const HOP_LENGTH: usize = 160;
 const MEL_BINS: usize = 64;
 const LANGUAGE_SLOTS: usize = 32;
 const MAX_SAMPLES: usize = 30 * SAMPLE_RATE;
+
+/// The reference front end's exact window and filterbank as little-endian f32:
+/// the window (320 values), then the filterbank as [64 mels][161 bins].
+/// Extracted from `multilingual_v2_rnnt_mel.npz` of the pinned package (revision
+/// 2ba2f3882940b11703320abcbf3163b0247a57ef, sha256 8c6fe983296b38324dc41bff809d65dd9199d064f7873936d0b9e71f2e53784d).
+/// Kept bit-exact: the crate's computed filterbank differs by ~1e-5, enough to
+/// change formatting decisions (digits vs words, punctuation) on some clips.
+const MEL_FRONTEND: &[u8] = include_bytes!("mel_frontend.f32");
 
 // The released encoder uses slot 0 for automatic conditioning, then these slots in order.
 const LANGUAGES: &[&str] = &[
@@ -52,6 +59,21 @@ pub struct GigaamMultilingualV2Model {
     filterbank: Array2<f32>,
 }
 
+fn mel_frontend() -> (Vec<f32>, Array2<f32>) {
+    let values: Vec<f32> = (0..MEL_FRONTEND.len() / 4)
+        .map(|i| {
+            let b = &MEL_FRONTEND[4 * i..4 * i + 4];
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        })
+        .collect();
+    let bins = WINDOW_LENGTH / 2 + 1;
+    assert_eq!(values.len(), WINDOW_LENGTH + MEL_BINS * bins);
+    let (window, filterbank) = values.split_at(WINDOW_LENGTH);
+    let filterbank = Array2::from_shape_vec((MEL_BINS, bins), filterbank.to_vec())
+        .expect("embedded filterbank shape");
+    (window.to_vec(), filterbank)
+}
+
 impl GigaamMultilingualV2Model {
     /// Load the published full-context INT8 package. The model emits the formatted E2E head.
     pub fn load(model_dir: &Path, quantization: &Quantization) -> Result<Self, TranscribeError> {
@@ -63,34 +85,21 @@ impl GigaamMultilingualV2Model {
         let encoder = model_dir.join(format!("{PREFIX}_encoder.int8.onnx"));
         let advance = model_dir.join(format!("{PREFIX}_advance.onnx"));
         let tokenizer = model_dir.join(format!("{PREFIX}_e2e_tokenizer.model"));
-        let mel = model_dir.join(format!("{PREFIX}_mel.npz"));
-        for path in [&encoder, &advance, &tokenizer, &mel] {
+        for path in [&encoder, &advance, &tokenizer] {
             if !path.is_file() {
                 return Err(TranscribeError::ModelNotFound(path.clone()));
             }
         }
 
-        let mut mel = NpzReader::new(File::open(mel)?)
-            .map_err(|err| TranscribeError::Config(format!("GigaAM mel archive: {err}")))?;
-        let window: Array1<f32> = mel
-            .by_name("window")
-            .map_err(|err| TranscribeError::Config(format!("GigaAM mel window: {err}")))?;
-        let filterbank: Array2<f32> = mel
-            .by_name("filterbank")
-            .map_err(|err| TranscribeError::Config(format!("GigaAM mel filterbank: {err}")))?;
-        if window.len() != WINDOW_LENGTH || filterbank.dim() != (WINDOW_LENGTH / 2 + 1, MEL_BINS) {
-            return Err(TranscribeError::Config(
-                "Invalid GigaAM mel dimensions".into(),
-            ));
-        }
         let tokenizer = SentencePieceProcessor::open(tokenizer)
             .map_err(|err| TranscribeError::Config(format!("GigaAM E2E tokenizer: {err}")))?;
+        let (window, filterbank) = mel_frontend();
         Ok(Self {
-            encoder: create_session_with_threads(&encoder, 3)?,
-            advance: create_session_with_threads(&advance, 3)?,
+            encoder: create_session(&encoder)?,
+            advance: create_session(&advance)?,
             tokenizer,
-            window: window.to_vec(),
-            filterbank: filterbank.t().as_standard_layout().into_owned(),
+            window,
+            filterbank,
         })
     }
 
@@ -207,7 +216,24 @@ fn language_slot(language: Option<&str>) -> Result<usize, TranscribeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{formatted_token_ids, language_slot, TranscribeError};
+    use super::{formatted_token_ids, language_slot, mel_frontend, TranscribeError};
+
+    #[test]
+    fn embedded_mel_frontend_is_a_hann_window_and_htk_filterbank() {
+        let (window, filterbank) = mel_frontend();
+        assert_eq!(window.len(), 320);
+        assert_eq!(filterbank.dim(), (64, 161));
+        // Periodic Hann: zero at the start, one at the centre.
+        assert_eq!(window[0], 0.0);
+        assert!((window[160] - 1.0).abs() < 1e-6);
+        // Every mel band is non-empty. Low bands are narrower than one FFT bin, so
+        // their sampled peaks can sit well below one.
+        for band in filterbank.rows() {
+            let peak = band.iter().cloned().fold(0.0f32, f32::max);
+            assert!(peak > 0.0 && peak <= 1.0, "{peak}");
+            assert!(band.iter().all(|&v| v >= 0.0));
+        }
+    }
 
     #[test]
     fn formatted_tokens_use_the_e2e_head_and_skip_padding() {

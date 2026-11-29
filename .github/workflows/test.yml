@@ -116,8 +116,8 @@ jobs:
           mkdir -p models
           curl -sL https://blob.handy.computer/sense-voice-int8.tar.gz | tar -xz -C models/
 
-      - name: Run Tests (SenseVoice and GigaAM Multilingual-v2)
-        run: cargo test --features "onnx,gigaam-multilingual-v2"
+      - name: Run Tests (SenseVoice)
+        run: cargo test --features onnx
 
       - name: Cache Silero VAD Model
         id: cache-silero-vad
