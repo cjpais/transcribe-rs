@@ -14,7 +14,7 @@ default = []
 audio-features = ["dep:ndarray", "dep:rustfft"]
 
 # ONNX-based models (SenseVoice, GigaAM, Parakeet, Moonshine, Canary)
-onnx = ["audio-features", "dep:ort", "dep:base64", "dep:regex", "dep:once_cell"]
+onnx = ["audio-features", "dep:ort", "dep:base64", "dep:regex", "dep:once_cell", "dep:sentencepiece-rs"]
 
 # Whisper via whisper.cpp (CPU-only by default; add whisper-metal, whisper-vulkan, or whisper-cuda for GPU)
 whisper-cpp = ["dep:whisper-rs", "whisper-rs/raw-api"]
@@ -66,6 +66,7 @@ regex = { version = "1.11.2", optional = true }
 once_cell = { version = "1.21.3", optional = true }
 rustfft = { version = "6", optional = true }
 base64 = { version = "0.22", optional = true }
+sentencepiece-rs = { version = "0.2.2", optional = true }
 
 # Whisperfile
 ureq = { version = "3", optional = true }
@@ -100,6 +101,10 @@ required-features = ["onnx"]
 
 [[example]]
 name = "gigaam"
+required-features = ["onnx"]
+
+[[example]]
+name = "gigaam_multilingual_v2"
 required-features = ["onnx"]
 
 [[example]]
@@ -140,6 +145,10 @@ required-features = ["onnx"]
 
 [[test]]
 name = "gigaam"
+required-features = ["onnx"]
+
+[[test]]
+name = "gigaam_multilingual_v2"
 required-features = ["onnx"]
 
 [[test]]
