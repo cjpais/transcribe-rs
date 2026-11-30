@@ -25,5 +25,8 @@ pub mod cohere;
 pub mod gigaam;
 pub mod gigaam_multilingual_v2;
 pub mod moonshine;
+pub mod paraformer;
 pub mod parakeet;
 pub mod sense_voice;
+pub mod zipformer_ctc;
+pub mod zipformer_transducer;
