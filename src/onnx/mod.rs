@@ -25,5 +25,6 @@ pub mod cohere;
 pub mod gigaam;
 pub mod gigaam_multilingual_v2;
 pub mod moonshine;
+pub mod nemotron;
 pub mod parakeet;
 pub mod sense_voice;
