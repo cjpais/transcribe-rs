@@ -163,7 +163,7 @@ impl SmoothedVad {
     ///
     /// Contains up to `prefill_frames + 1` most recent frames. Useful for
     /// higher-level chunking logic that needs audio history when speech onset
-    /// is detected.
+    /// is detected. Frames of a speech region are dropped when it ends.
     pub fn frame_buffer(&self) -> &VecDeque<Vec<f32>> {
         &self.frame_buffer
     }
@@ -211,6 +211,11 @@ impl Vad for SmoothedVad {
                     Ok(true)
                 } else {
                     self.in_speech = false;
+                    // The frames before this one were reported as speech, so
+                    // the caller already has them. Keep them out of the next
+                    // prefill.
+                    let reported = self.frame_buffer.len().saturating_sub(1);
+                    self.frame_buffer.drain(..reported);
                     Ok(false)
                 }
             }
@@ -442,6 +447,29 @@ mod tests {
         let prefill = vad.drain_prefill();
         // Buffer had: [S1, S2, S3, F1, F2], pop F2 → return [S1, S2, S3, F1]
         assert_eq!(prefill.len(), 4 * 480);
+    }
+
+    #[test]
+    fn smoothed_drain_prefill_leaves_out_reported_speech() {
+        let mut vad = make_smoothed(1, 1, 5);
+        let speech = vec![1.0f32; 480];
+        let silence = vec![0.0f32; 480];
+
+        // First speech region: 3 speech frames and 1 hangover frame
+        assert!(vad.is_speech(&speech).unwrap());
+        vad.drain_prefill();
+        assert!(vad.is_speech(&speech).unwrap());
+        assert!(vad.is_speech(&speech).unwrap());
+        assert!(vad.is_speech(&silence).unwrap());
+
+        // Short pause, then speech again
+        assert!(!vad.is_speech(&silence).unwrap());
+        assert!(!vad.is_speech(&silence).unwrap());
+        assert!(vad.is_speech(&speech).unwrap());
+
+        // Only the 2 frames of the pause are new to the caller
+        let prefill = vad.drain_prefill();
+        assert_eq!(prefill, vec![0.0f32; 2 * 480]);
     }
 
     #[test]

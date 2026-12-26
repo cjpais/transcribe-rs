@@ -670,6 +670,36 @@ mod tests {
     }
 
     #[test]
+    fn vad_chunked_prefill_does_not_repeat_audio_after_short_pause() {
+        let inner = EnergyVad::new(480, 0.01);
+        let vad = SmoothedVad::new(Box::new(inner), 5, 1, 2);
+        let config = VadChunkedConfig {
+            min_chunk_secs: 0.0,
+            ..Default::default()
+        };
+        let mut t = VadChunked::new(Box::new(vad), config, TranscribeOptions::default());
+        let mut model = MockModel;
+
+        // 10 speech frames, a pause of 2 frames, 10 speech frames
+        let mut audio = make_speech(480, 10);
+        audio.extend(make_silence(480, 2));
+        audio.extend(make_speech(480, 10));
+        audio.extend(make_silence(480, 5));
+
+        let results = t.feed(&mut model, &audio).unwrap();
+        assert_eq!(results.len(), 2);
+        // 10 speech frames + 1 hangover frame
+        assert_eq!(results[0].text, "chunk_5280");
+        // The other frame of the pause + 10 speech frames + 1 hangover frame
+        assert_eq!(results[1].text, "chunk_5760");
+
+        // The second chunk starts where the first one ends
+        let first = &results[0].segments.as_ref().unwrap()[0];
+        let second = &results[1].segments.as_ref().unwrap()[0];
+        assert!((second.start - first.end).abs() < 0.001);
+    }
+
+    #[test]
     fn vad_chunked_prefill_timestamp_accounts_for_prefill() {
         let inner = EnergyVad::new(480, 0.01);
         let vad = SmoothedVad::new(Box::new(inner), 5, 0, 2);
