@@ -40,6 +40,32 @@ impl Default for VadChunkedConfig {
     }
 }
 
+/// Samples that follow each other both in a chunk and in the session.
+#[derive(Clone, Copy)]
+struct Run {
+    /// Index of the first sample in the chunk.
+    chunk_start: usize,
+    /// Index of the first sample in the session.
+    session_start: usize,
+}
+
+/// Convert a time in a chunk to a time in the session.
+///
+/// Where one run ends and the next one starts, an end time belongs to the
+/// first of them (`is_end`) and a start time to the second.
+fn session_time(runs: &[Run], secs: f32, is_end: bool) -> f32 {
+    let sample = (secs * SAMPLE_RATE).round() as usize;
+    let run = runs
+        .iter()
+        .rev()
+        .find(|run| run.chunk_start < sample || (run.chunk_start == sample && !is_end))
+        .or(runs.first());
+    match run {
+        Some(run) => secs + (run.session_start as f32 - run.chunk_start as f32) / SAMPLE_RATE,
+        None => secs,
+    }
+}
+
 /// VAD-based chunked transcription.
 ///
 /// Splits audio on speech/silence boundaries detected by a [`Vad`].
@@ -60,10 +86,9 @@ pub struct VadChunked {
     pending: Vec<f32>,
     in_speech: bool,
     elapsed_samples: usize,
-    /// Sample offset where the first sample entered the current speech
-    /// buffer. Used for accurate timestamp calculation, especially when
-    /// short speech carries forward across silence gaps.
-    speech_start_sample: Option<usize>,
+    /// Where the audio in `speech_buffer` comes from. There is more than one
+    /// run when short speech was carried forward across a silence gap.
+    speech_runs: Vec<Run>,
     chunk_index: usize,
     results: Vec<TranscriptionResult>,
 }
@@ -78,10 +103,46 @@ impl VadChunked {
             pending: Vec::new(),
             in_speech: false,
             elapsed_samples: 0,
-            speech_start_sample: None,
+            speech_runs: Vec::new(),
             chunk_index: 0,
             results: Vec::new(),
         }
+    }
+
+    /// Append audio that starts at `session_start` to the speech buffer.
+    fn push_speech(&mut self, samples: &[f32], session_start: usize) {
+        let chunk_start = self.speech_buffer.len();
+        let continues = self.speech_runs.last().is_some_and(|run| {
+            run.session_start + (chunk_start - run.chunk_start) == session_start
+        });
+        if !continues {
+            self.speech_runs.push(Run {
+                chunk_start,
+                session_start,
+            });
+        }
+        self.speech_buffer.extend_from_slice(samples);
+    }
+
+    /// Remove the first `len` samples from the speech buffer. The remainder
+    /// stays for the next chunk.
+    fn take_speech(&mut self, len: usize) -> (Vec<f32>, Vec<Run>) {
+        let chunk: Vec<f32> = self.speech_buffer.drain(..len).collect();
+        let runs = std::mem::take(&mut self.speech_runs);
+        if !self.speech_buffer.is_empty() {
+            let first = runs
+                .iter()
+                .rposition(|run| run.chunk_start <= len)
+                .unwrap_or(0);
+            self.speech_runs = runs[first..]
+                .iter()
+                .map(|run| Run {
+                    chunk_start: run.chunk_start.saturating_sub(len),
+                    session_start: run.session_start + len.saturating_sub(run.chunk_start),
+                })
+                .collect();
+        }
+        (chunk, runs)
     }
 
     /// When force-splitting, scan backward over `search_secs` of the
@@ -124,22 +185,8 @@ impl VadChunked {
             buf_len as f32 / SAMPLE_RATE,
         );
 
-        // Drain the chunk; remainder stays in speech_buffer.
-        let chunk: Vec<f32> = self.speech_buffer.drain(..best_offset).collect();
-        let chunk_start_secs = self.speech_start_sample.unwrap_or_else(|| {
-            self.elapsed_samples
-                .saturating_sub(self.speech_buffer.len() + chunk.len())
-        }) as f32
-            / SAMPLE_RATE;
-
-        // Update speech_start_sample for the remainder
-        if self.speech_buffer.is_empty() {
-            self.speech_start_sample = None;
-        } else {
-            self.speech_start_sample = self.speech_start_sample.map(|s| s + best_offset);
-        }
-
-        self.transcribe_chunk(model, chunk, chunk_start_secs)
+        let (chunk, runs) = self.take_speech(best_offset);
+        self.transcribe_chunk(model, chunk, &runs)
     }
 
     /// Take the entire speech buffer and transcribe it as one chunk.
@@ -147,29 +194,23 @@ impl VadChunked {
         &mut self,
         model: &mut dyn SpeechModel,
     ) -> Result<TranscriptionResult, TranscribeError> {
-        let samples = std::mem::take(&mut self.speech_buffer);
-        let chunk_start_secs = self
-            .speech_start_sample
-            .unwrap_or_else(|| self.elapsed_samples.saturating_sub(samples.len()))
-            as f32
-            / SAMPLE_RATE;
-        self.speech_start_sample = None;
-        self.transcribe_chunk(model, samples, chunk_start_secs)
+        let (chunk, runs) = self.take_speech(self.speech_buffer.len());
+        self.transcribe_chunk(model, chunk, &runs)
     }
 
-    /// Transcribe a chunk of audio samples at a given position. Does not
-    /// touch `self.speech_buffer` or `self.speech_start_sample` — callers
+    /// Transcribe a chunk of audio samples that come from the given `runs`.
+    /// Does not touch `self.speech_buffer` or `self.speech_runs` — callers
     /// manage buffer state before calling this.
     fn transcribe_chunk(
         &mut self,
         model: &mut dyn SpeechModel,
         samples: Vec<f32>,
-        chunk_start_secs: f32,
+        runs: &[Run],
     ) -> Result<TranscriptionResult, TranscribeError> {
         log::info!(
             "chunk {}: start={:.2}s duration={:.2}s samples={} padding={:.0}ms",
             self.chunk_index,
-            chunk_start_secs,
+            session_time(runs, 0.0, false),
             samples.len() as f32 / SAMPLE_RATE,
             samples.len(),
             self.config.padding_secs * 1000.0,
@@ -177,14 +218,18 @@ impl VadChunked {
 
         self.chunk_index += 1;
 
-        let result = transcribe_padded(
+        let mut result = transcribe_padded(
             model,
             &samples,
             self.config.padding_secs,
             self.config.min_chunk_secs,
-            chunk_start_secs,
+            0.0,
             &self.options,
         )?;
+        for segment in result.segments.iter_mut().flatten() {
+            segment.start = session_time(runs, segment.start, false);
+            segment.end = session_time(runs, segment.end, true);
+        }
 
         log::info!("  -> \"{}\"", result.text.trim());
 
@@ -203,10 +248,7 @@ impl VadChunked {
         // empty/whitespace text that merge filters out.
         if !self.pending.is_empty() {
             let pending = std::mem::take(&mut self.pending);
-            if self.speech_buffer.is_empty() && self.speech_start_sample.is_none() {
-                self.speech_start_sample = Some(self.elapsed_samples);
-            }
-            self.speech_buffer.extend_from_slice(&pending);
+            self.push_speech(&pending, self.elapsed_samples);
             self.elapsed_samples += pending.len();
         }
 
@@ -230,7 +272,7 @@ impl VadChunked {
         self.pending.clear();
         self.in_speech = false;
         self.elapsed_samples = 0;
-        self.speech_start_sample = None;
+        self.speech_runs.clear();
         self.chunk_index = 0;
         self.vad.reset();
     }
@@ -266,16 +308,13 @@ impl Transcriber for VadChunked {
             self.elapsed_samples += frame_size;
 
             if is_speech {
+                let frame_start = self.elapsed_samples - frame_size;
                 if !self.in_speech {
                     // Speech onset — recover pre-onset audio from VAD prefill
                     let prefill = self.vad.drain_prefill();
-                    if self.speech_start_sample.is_none() {
-                        self.speech_start_sample =
-                            Some((self.elapsed_samples - frame_size).saturating_sub(prefill.len()));
-                    }
-                    self.speech_buffer.extend_from_slice(&prefill);
+                    self.push_speech(&prefill, frame_start.saturating_sub(prefill.len()));
                 }
-                self.speech_buffer.extend_from_slice(frame);
+                self.push_speech(frame, frame_start);
                 self.in_speech = true;
 
                 // Force-split if exceeding max duration
@@ -457,6 +496,77 @@ mod tests {
             "expected start near 0.0, got {}",
             segs[0].start
         );
+    }
+
+    #[test]
+    fn vad_chunked_carry_forward_timestamps_include_gap() {
+        let vad = EnergyVad::new(480, 0.01);
+        let config = VadChunkedConfig {
+            min_chunk_secs: 1.0,
+            ..Default::default()
+        };
+        let mut t = VadChunked::new(Box::new(vad), config, TranscribeOptions::default());
+        let mut model = MockModel;
+
+        // 10 speech frames, 3 seconds of silence, 40 speech frames
+        let mut audio = make_speech(480, 10);
+        audio.extend(make_silence(480, 100));
+        audio.extend(make_speech(480, 40));
+        audio.extend(make_silence(480, 5));
+
+        let results = t.feed(&mut model, &audio).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].text, "chunk_24000"); // 50 * 480 samples
+
+        // The speech ends after 150 frames = 4.5s, not after 50 frames
+        let seg = &results[0].segments.as_ref().unwrap()[0];
+        assert!((seg.start - 0.0).abs() < 0.001, "start {}", seg.start);
+        assert!((seg.end - 4.5).abs() < 0.001, "end {}", seg.end);
+    }
+
+    #[test]
+    fn vad_chunked_timestamps_after_force_split_and_gap() {
+        let vad = EnergyVad::new(480, 0.01);
+        let config = VadChunkedConfig {
+            min_chunk_secs: 0.3,
+            max_chunk_secs: 0.6, // 20 frames
+            ..Default::default()
+        };
+        let mut t = VadChunked::new(Box::new(vad), config, TranscribeOptions::default());
+        let mut model = MockModel;
+
+        // The first 20 frames are split off. The other 5 are carried forward.
+        let mut audio = make_speech(480, 25);
+        audio.extend(make_silence(480, 100));
+        audio.extend(make_speech(480, 10));
+        audio.extend(make_silence(480, 5));
+
+        let results = t.feed(&mut model, &audio).unwrap();
+        assert_eq!(results.len(), 2);
+
+        // Frames 20 to 135
+        let seg = &results[1].segments.as_ref().unwrap()[0];
+        assert!((seg.start - 0.6).abs() < 0.001, "start {}", seg.start);
+        assert!((seg.end - 4.05).abs() < 0.001, "end {}", seg.end);
+    }
+
+    #[test]
+    fn session_time_at_a_gap() {
+        // 1 second of audio from the start, then audio from second 5 on
+        let runs = [
+            Run {
+                chunk_start: 0,
+                session_start: 0,
+            },
+            Run {
+                chunk_start: 16000,
+                session_start: 80000,
+            },
+        ];
+        assert_eq!(session_time(&runs, 0.5, false), 0.5);
+        assert_eq!(session_time(&runs, 1.0, true), 1.0);
+        assert_eq!(session_time(&runs, 1.0, false), 5.0);
+        assert_eq!(session_time(&runs, 1.5, true), 5.5);
     }
 
     #[test]
